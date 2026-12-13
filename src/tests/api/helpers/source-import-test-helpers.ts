@@ -3,7 +3,7 @@ import { fileURLToPath } from 'node:url';
 import { expect, it } from 'vitest';
 import type { NormalizedEntity } from '$lib/types';
 
-type SourcePostHandler = (event: { params: { source: string }; request: Request }) => Promise<Response>;
+type SourcePostHandler = (event: never) => Promise<Response>;
 
 type PersistDatasetCall = [string, NormalizedEntity[]];
 

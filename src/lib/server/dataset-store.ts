@@ -1,8 +1,8 @@
-import { randomUUID } from 'node:crypto';
-import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
+import { createHash, randomUUID } from 'node:crypto';
+import { mkdir, open, readdir, readFile, stat, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { NormalizedEntity, SourceId, ErlaubnisDetail } from '$lib/types';
-import { getColumnsForSource, getColumnKeySet } from '$lib/server/sources/registry';
+import { getColumnsForSource, getColumnKeySet, getSource } from '$lib/server/sources/registry';
 
 export type DatasetKind = SourceId;
 
@@ -15,6 +15,40 @@ export interface FilterOptionEntry {
 }
 
 export type FilterOptionsMap = Record<string, FilterOptionEntry[]>;
+
+export type DatasetFormat = 'json' | 'csv' | 'html' | 'unknown';
+export type DatasetMethod = 'upload' | 'download' | 'api';
+
+export interface DatasetMeta {
+	datasetId: string;
+	sourceId: DatasetKind;
+	createdAt: string;
+	method: DatasetMethod;
+	sourceUrl: string | null;
+	format: DatasetFormat;
+	rowCount: number;
+	bytes: number;
+	sha256: string | null;
+	parserVersion: string;
+}
+
+export interface DatasetSnapshot extends DatasetMeta {
+	active: boolean;
+}
+
+export class DatasetNotFoundError extends Error {
+	constructor(datasetId: string) {
+		super(`Dataset introuvable: ${datasetId}`);
+		this.name = 'DatasetNotFoundError';
+	}
+}
+
+export class ActiveDatasetError extends Error {
+	constructor() {
+		super('Impossible de supprimer le dataset actif. Activez un autre snapshot avant de le supprimer.');
+		this.name = 'ActiveDatasetError';
+	}
+}
 
 interface StoredDataset {
 	entities: NormalizedEntity[];
@@ -32,6 +66,9 @@ export interface DatasetLoadProgress {
 }
 
 const STORAGE_DIR = join(process.cwd(), '.data', 'uploads');
+const META_DIR = join(process.cwd(), '.data', 'meta');
+const ACTIVE_DIR = join(process.cwd(), '.data', 'active');
+export const DATASET_PARSER_VERSION = '1';
 const LOAD_PROGRESS_TTL_MS = 5 * 60 * 1000;
 const datasetLoadProgress = new Map<string, DatasetLoadProgress>();
 
@@ -121,8 +158,16 @@ export function createDatasetProgressReporter(kind: DatasetKind, requestId?: str
 	};
 }
 
+function isDatasetForKind(kind: DatasetKind, datasetId: string): boolean {
+	if (!datasetId.startsWith(`${kind}-`)) return false;
+	if (!/^[a-z-]+-[0-9]+-[a-f0-9]+$/i.test(datasetId)) return false;
+	const afterKind = datasetId.slice(kind.length + 1);
+	if (!kind.includes('-') && /^[a-z]/.test(afterKind)) return false;
+	return true;
+}
+
 function getDatasetPath(kind: DatasetKind, datasetId: string): string {
-	if (!datasetId.startsWith(`${kind}-`) || !/^[a-z-]+-[0-9]+-[a-f0-9]+$/i.test(datasetId)) {
+	if (!isDatasetForKind(kind, datasetId)) {
 		throw new Error('Identifiant de dataset invalide');
 	}
 
@@ -132,6 +177,92 @@ function getDatasetPath(kind: DatasetKind, datasetId: string): string {
 function getDatasetTimestamp(datasetId: string): number {
 	const match = datasetId.match(/^[a-z-]+-([0-9]+)-[a-f0-9]+$/i);
 	return match ? Number(match[1]) : 0;
+}
+
+function getMetaPath(kind: DatasetKind, datasetId: string): string {
+	if (!isDatasetForKind(kind, datasetId)) {
+		throw new Error('Identifiant de dataset invalide');
+	}
+	return join(META_DIR, `${datasetId}.json`);
+}
+
+function getActivePath(kind: DatasetKind): string {
+	if (!/^[a-z-]+$/.test(kind)) {
+		throw new Error('Source invalide');
+	}
+	return join(ACTIVE_DIR, `${kind}.json`);
+}
+
+function isDatasetMeta(value: unknown): value is DatasetMeta {
+	if (!value || typeof value !== 'object') return false;
+	const meta = value as Record<string, unknown>;
+	return (
+		typeof meta.datasetId === 'string' &&
+		typeof meta.sourceId === 'string' &&
+		typeof meta.createdAt === 'string' &&
+		typeof meta.rowCount === 'number' &&
+		typeof meta.bytes === 'number'
+	);
+}
+
+async function writeDatasetMeta(meta: DatasetMeta): Promise<void> {
+	await mkdir(META_DIR, { recursive: true });
+	await writeFile(getMetaPath(meta.sourceId, meta.datasetId), JSON.stringify(meta, null, 2), 'utf-8');
+}
+
+async function readTailCount(kind: DatasetKind, datasetId: string): Promise<number | null> {
+	const file = await open(getDatasetPath(kind, datasetId), 'r');
+	try {
+		const info = await file.stat();
+		const size = Math.min(info.size, 128 * 1024);
+		if (size <= 0) return null;
+		const buffer = Buffer.alloc(size);
+		await file.read(buffer, 0, size, Math.max(0, info.size - size));
+		const tail = buffer.toString('utf8');
+		const match = tail.match(/"count"\s*:\s*(\d+)\s*}\s*$/);
+		return match ? Number(match[1]) : null;
+	} finally {
+		await file.close();
+	}
+}
+
+async function ensureDatasetMeta(kind: DatasetKind, datasetId: string): Promise<DatasetMeta> {
+	try {
+		const raw = await readFile(getMetaPath(kind, datasetId), 'utf-8');
+		const parsed: unknown = JSON.parse(raw);
+		if (isDatasetMeta(parsed) && parsed.datasetId === datasetId && parsed.sourceId === kind) {
+			return parsed;
+		}
+	} catch {
+		// Missing or malformed metadata: rebuild it below.
+	}
+
+	const info = await stat(getDatasetPath(kind, datasetId));
+	let rowCount = await readTailCount(kind, datasetId);
+	if (rowCount === null) {
+		const stored = await readDataset(kind, datasetId);
+		rowCount = stored.count;
+	}
+
+	const meta: DatasetMeta = {
+		datasetId,
+		sourceId: kind,
+		createdAt: new Date(getDatasetTimestamp(datasetId)).toISOString(),
+		method: 'upload',
+		sourceUrl: null,
+		format: (getSource(kind)?.uploadFormats[0] ?? 'unknown') as DatasetFormat,
+		rowCount,
+		bytes: info.size,
+		sha256: null,
+		parserVersion: 'legacy'
+	};
+	try {
+		await writeDatasetMeta(meta);
+	} catch (error) {
+		// The snapshot can still be listed even if the sidecar cannot be written.
+		console.error(`[dataset-store] Impossible d'écrire les métadonnées de ${datasetId}`, error);
+	}
+	return meta;
 }
 
 
@@ -151,10 +282,18 @@ function buildFilterOptionsWithCounts(entities: NormalizedEntity[], keys: string
 	return result;
 }
 
-export async function persistDataset(
+export interface PersistDatasetOptions {
+	method?: DatasetMethod;
+	sourceUrl?: string | null;
+	format?: DatasetFormat;
+	createdAt?: string;
+}
+
+async function persistDatasetInternal(
 	kind: DatasetKind,
-	entities: NormalizedEntity[]
-): Promise<{ datasetId: string; count: number }> {
+	entities: NormalizedEntity[],
+	options: PersistDatasetOptions = {}
+): Promise<{ datasetId: string; count: number; meta: DatasetMeta }> {
 	await mkdir(STORAGE_DIR, { recursive: true });
 
 	const datasetId = `${kind}-${Date.now()}-${randomUUID().slice(0, 8)}`;
@@ -173,9 +312,53 @@ export async function persistDataset(
 
 	const filterOptions = buildFilterOptionsWithCounts(sorted, filterOptionKeys);
 	const stored: StoredDataset = { entities: sorted, filterOptions, count: sorted.length };
-	await writeFile(filePath, JSON.stringify(stored), 'utf-8');
+	const payload = JSON.stringify(stored);
+	await writeFile(filePath, payload, 'utf-8');
 
-	return { datasetId, count: sorted.length };
+	const meta: DatasetMeta = {
+		datasetId,
+		sourceId: kind,
+		createdAt: options.createdAt ?? new Date().toISOString(),
+		method: options.method ?? 'upload',
+		sourceUrl: options.sourceUrl ?? null,
+		format: options.format ?? ((getSource(kind)?.uploadFormats[0] as DatasetFormat | undefined) ?? 'unknown'),
+		rowCount: sorted.length,
+		bytes: Buffer.byteLength(payload, 'utf8'),
+		sha256: createHash('sha256').update(payload).digest('hex'),
+		parserVersion: DATASET_PARSER_VERSION
+	};
+	try {
+		await writeDatasetMeta(meta);
+	} catch (error) {
+		console.error(`[dataset-store] Impossible d'écrire les métadonnées de ${datasetId}`, error);
+	}
+
+	// If the source has no active snapshot yet, make the newest one active.
+	// An existing active snapshot is never replaced by a new upload.
+	try {
+		await getActiveDatasetId(kind);
+	} catch (error) {
+		console.error(`[dataset-store] Impossible de définir le dataset actif pour ${kind}`, error);
+	}
+
+	return { datasetId, count: sorted.length, meta };
+}
+
+/** Upload path: unchanged two-argument signature used by the existing upload API. */
+export async function persistDataset(
+	kind: DatasetKind,
+	entities: NormalizedEntity[]
+): Promise<{ datasetId: string; count: number; meta?: DatasetMeta }> {
+	return persistDatasetInternal(kind, entities);
+}
+
+/** Download/API path: allows recording method, source URL and format. */
+export async function persistDatasetWithMeta(
+	kind: DatasetKind,
+	entities: NormalizedEntity[],
+	options: PersistDatasetOptions
+): Promise<{ datasetId: string; count: number; meta: DatasetMeta }> {
+	return persistDatasetInternal(kind, entities, options);
 }
 
 
@@ -345,24 +528,110 @@ function matchesExcludeFilter(values: string[], filterValues: string[], mode: 'O
 	if (normalizedFilter.has('__non_empty__')) return false;
 	return !normalizedValues.every((v) => normalizedFilter.has(v));
 }
-export async function getLatestDatasetId(kind: DatasetKind): Promise<string | null> {
+async function listDatasetIds(kind: DatasetKind): Promise<string[]> {
 	try {
 		const files = await readdir(STORAGE_DIR);
-		const latest = files
-			.filter((file) => {
-				if (!file.startsWith(`${kind}-`) || !file.endsWith('.json')) return false;
-				// Exclude variant files: "eba-credit-*" also starts with "eba-" but belongs to a variant.
-				const afterKind = file.slice(kind.length + 1);
-				if (!kind.includes('-') && /^[a-z]/.test(afterKind)) return false;
-				return true;
-			})
-			.map((file) => file.replace(/\.json$/i, ''))
-			.sort((a, b) => getDatasetTimestamp(b) - getDatasetTimestamp(a))[0];
-
-		return latest || null;
+		return files
+			.filter((file) => file.endsWith('.json'))
+			.map((file) => file.slice(0, -'.json'.length))
+			.filter((datasetId) => isDatasetForKind(kind, datasetId))
+			.sort((a, b) => getDatasetTimestamp(b) - getDatasetTimestamp(a));
 	} catch {
-		return null;
+		return [];
 	}
+}
+
+export async function getLatestDatasetId(kind: DatasetKind): Promise<string | null> {
+	const ids = await listDatasetIds(kind);
+	return ids[0] ?? null;
+}
+
+export async function setActiveDataset(kind: DatasetKind, datasetId: string): Promise<void> {
+	if (!isDatasetForKind(kind, datasetId)) throw new DatasetNotFoundError(datasetId);
+	try {
+		await stat(getDatasetPath(kind, datasetId));
+	} catch {
+		throw new DatasetNotFoundError(datasetId);
+	}
+
+	await mkdir(ACTIVE_DIR, { recursive: true });
+	await writeFile(
+		getActivePath(kind),
+		JSON.stringify({ datasetId, activatedAt: new Date().toISOString() }, null, 2),
+		'utf-8'
+	);
+}
+
+export async function getActiveDatasetId(kind: DatasetKind): Promise<string | null> {
+	try {
+		const raw = await readFile(getActivePath(kind), 'utf-8');
+		const parsed: unknown = JSON.parse(raw);
+		if (
+			parsed &&
+			typeof parsed === 'object' &&
+			typeof (parsed as { datasetId?: unknown }).datasetId === 'string'
+		) {
+			const datasetId = (parsed as { datasetId: string }).datasetId;
+			if (isDatasetForKind(kind, datasetId)) {
+				try {
+					await stat(getDatasetPath(kind, datasetId));
+					return datasetId;
+				} catch {
+					// Stale pointer: fall back to the latest snapshot.
+				}
+			}
+		}
+	} catch {
+		// No active pointer yet.
+	}
+
+	const latest = await getLatestDatasetId(kind);
+	if (latest) {
+		try {
+			await setActiveDataset(kind, latest);
+		} catch {
+			// Ignore: the caller can still use the latest snapshot.
+		}
+		return latest;
+	}
+	return null;
+}
+
+export async function listDatasets(kind: DatasetKind): Promise<DatasetSnapshot[]> {
+	const ids = await listDatasetIds(kind);
+	const activeId = await getActiveDatasetId(kind);
+	const snapshots: DatasetSnapshot[] = [];
+
+	for (const datasetId of ids) {
+		try {
+			const meta = await ensureDatasetMeta(kind, datasetId);
+			snapshots.push({ ...meta, active: datasetId === activeId });
+		} catch (error) {
+			console.error(`[dataset-store] Impossible de lire le dataset ${datasetId}`, error);
+		}
+	}
+
+	return snapshots;
+}
+
+export async function deleteDataset(kind: DatasetKind, datasetId: string): Promise<void> {
+	if (!isDatasetForKind(kind, datasetId)) throw new DatasetNotFoundError(datasetId);
+	try {
+		await stat(getDatasetPath(kind, datasetId));
+	} catch {
+		throw new DatasetNotFoundError(datasetId);
+	}
+
+	const activeId = await getActiveDatasetId(kind);
+	if (activeId === datasetId) throw new ActiveDatasetError();
+
+	await unlink(getDatasetPath(kind, datasetId));
+	try {
+		await unlink(getMetaPath(kind, datasetId));
+	} catch {
+		// No sidecar metadata.
+	}
+	datasetCache.delete(datasetId);
 }
 
 

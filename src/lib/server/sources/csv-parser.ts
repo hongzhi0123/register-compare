@@ -1,5 +1,21 @@
-export function parseCsv(text: string, delimiter: string = ';'): Record<string, string>[] {
-	const lines = splitCsvLines(text);
+export interface ParseCsvOptions {
+	/**
+	 * When false, every line is treated as one record. BaFin's export is
+	 * line-oriented and contains an occasional unbalanced quote, which would
+	 * otherwise make a multiline parser swallow thousands of following rows.
+	 */
+	allowMultiline?: boolean;
+}
+
+export function parseCsv(
+	text: string,
+	delimiter: string = ';',
+	options: ParseCsvOptions = {}
+): Record<string, string>[] {
+	// BaFin exports start with a UTF-8 BOM and use 0x1A as a replacement for
+	// characters its export cannot encode. Strip both so headers and names match.
+	const normalized = text.replace(/^\uFEFF/, '');
+	const lines = splitCsvLines(normalized, options.allowMultiline ?? true);
 	if (lines.length === 0) return [];
 
 	const headers = parseCsvLine(lines[0], delimiter).map((h) => h.trim());
@@ -9,7 +25,7 @@ export function parseCsv(text: string, delimiter: string = ';'): Record<string, 
 		const values = parseCsvLine(lines[i], delimiter);
 		const row: Record<string, string> = {};
 		for (let j = 0; j < headers.length; j++) {
-			row[headers[j]] = values[j]?.trim() ?? '';
+			row[headers[j]] = (values[j]?.trim() ?? '').replace(/\u001A/g, '');
 		}
 		rows.push(row);
 	}
@@ -17,7 +33,11 @@ export function parseCsv(text: string, delimiter: string = ';'): Record<string, 
 	return rows;
 }
 
-function splitCsvLines(text: string): string[] {
+function splitCsvLines(text: string, allowMultiline: boolean): string[] {
+	if (!allowMultiline) {
+		return text.split(/\r?\n/);
+	}
+
 	const lines: string[] = [];
 	let current = '';
 	let inQuotes = false;

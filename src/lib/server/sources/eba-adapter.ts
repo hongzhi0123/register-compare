@@ -471,7 +471,14 @@ function normalizeEbaEntity(raw: Record<string, unknown>): NormalizedEntity | nu
 	const propsRaw = extractPropertiesRaw(raw);
 	const country = extractCountry(props);
 
-	const siren = normalizeSiren(props['ENT_NAT_REF_COD'] || '');
+	const entityCode = raw.EntityCode ? String(raw.EntityCode) : props['ENT_COD'] || undefined;
+
+	// Prefer the national reference code, but do not drop the entity when it is
+	// missing: some CIR entries (e.g. Ekspres Bank AS) only carry an ENT_COD/LEI.
+	const siren =
+		normalizeSiren(props['ENT_NAT_REF_COD'] || '') ||
+		normalizeSiren(props['ENT_COD'] || '') ||
+		normalizeSiren(entityCode || '');
 	if (!siren) return null;
 	const rolesByCountry = extractRolesByCountry(raw, props, propsRaw, country || 'FRANCE');
 
@@ -499,7 +506,7 @@ function normalizeEbaEntity(raw: Record<string, unknown>): NormalizedEntity | nu
 		pays: country || 'FRANCE',
 		categorie: mapEbaTypeToCategory(String(raw.EntityType || '')),
 		lei: null,
-		entityCode: raw.EntityCode ? String(raw.EntityCode) : undefined,
+		entityCode,
 		source: 'eba',
 		rolesByCountry,
 		rolesSummary: summarizeRoles(rolesByCountry),

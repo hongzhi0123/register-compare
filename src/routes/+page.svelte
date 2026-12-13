@@ -1,4 +1,4 @@
-﻿<script lang="ts">
+<script lang="ts">
 	import { onMount } from 'svelte';
 	import SourceUpload from '$lib/components/SourceUpload.svelte';
 	import type { ComparisonMatch, ComparisonOptions, ComparisonResult, CountryRoleDetail, CountryRoles, NormalizedEntity, SourceId } from '$lib/types';
@@ -331,6 +331,10 @@
 		}
 		textFilters[side] = tf;
 		excludeFilters[side] = sf;
+		// Filter modes are per column and must not leak across sources.
+		// A stale "All" mode makes a category multi-select behave as AND,
+		// so selecting two mutually exclusive Gattungen returns zero rows.
+		filterModes[side] = {};
 		filterOptions[side] = {};
 		openFilters[side] = null;
 
@@ -459,6 +463,12 @@
 
 	function setExcludeFilter(side: Side, key: string, values: string[]) {
 		excludeFilters[side] = { ...excludeFilters[side], [key]: values };
+	}
+
+	function resetFilter(side: Side, key: string): void {
+		setExcludeFilter(side, key, []);
+		setFilterMode(side, key, 'or');
+		if ((textFilters[side][key] ?? '').trim()) setTextFilter(side, key, '');
 	}
 
 	function applyFilters(side: Side) {
@@ -1065,6 +1075,12 @@
 					Back to filtered tables
 				</button>
 			{/if}
+			<a
+				href="/sources"
+				class="rounded border border-blue-300 px-4 py-2 text-sm font-medium text-blue-700 hover:bg-blue-50"
+			>
+				Data sources
+			</a>
 		</div>
 	</div>
 
@@ -1279,17 +1295,19 @@
 																																																																				<button
 																																																																					type="button"
 																																																																					class="rounded px-2 py-0.5 text-xs border transition {getFilterMode(s, col.key) !== 'and' ? 'bg-blue-600 text-white border-blue-600' : 'bg-white text-gray-600 border-gray-300 hover:bg-gray-100'}"
-																																																																					onclick={() => setFilterMode(s, col.key, 'or')}>Any</button>
+																																																																					title="Match any selected value (OR)"
+																																																																					onclick={() => setFilterMode(s, col.key, 'or')}>Or</button>
 																																																																				<button
 																																																																					type="button"
 																																																																					class="rounded px-2 py-0.5 text-xs border transition {getFilterMode(s, col.key) === 'and' ? 'bg-blue-600 text-white border-blue-600' : 'bg-white text-gray-600 border-gray-300 hover:bg-gray-100'}"
-																																																																					onclick={() => setFilterMode(s, col.key, 'and')}>All</button>
+																																																																					title="Match all selected values (AND)"
+																																																																					onclick={() => setFilterMode(s, col.key, 'and')}>And</button>
 																																																																			</div>
 																																																																		{/if}
 																																<button
 																																	type="button"
 																																	class="mt-1 block w-full text-left px-1 py-0.5 text-xs text-gray-400 hover:text-gray-600"
-																																	onclick={() => setExcludeFilter(s, col.key, [])}
+																																	onclick={() => resetFilter(s, col.key)}
 																																>
 																																	Reset
 																																</button>

@@ -3,7 +3,7 @@ import type { NormalizedEntity } from '$lib/types';
 import { parseEbaEntities } from './eba-adapter';
 import { parseRegafiEntities } from './regafi-adapter';
 import { parseBafinEntities } from './bafin-adapter';
-import { parseFmaEntities } from './fma-adapter';
+import { parseFmaCreditEntities, parseFmaEntities, parseFmaPaymentEntities } from './fma-adapter';
 
 const EBA_COLUMNS: SourceColumnDef[] = [
 	{ key: 'siren', label: 'ID', sortable: true, filterType: 'text-select' },
@@ -56,6 +56,16 @@ const FMA_COLUMNS: SourceColumnDef[] = [
 	{ key: 'extra:bankleitzahl', label: 'Bankleitzahl', sortable: true, filterType: 'text-select' },
 	{ key: 'extra:firmenbuchnummer', label: 'Firmenbuchnr.', sortable: true, filterType: 'text-select' },
 	{ key: 'extra:website', label: 'Website', sortable: false, filterType: 'none' }
+];
+
+const FMA_CREDIT_COLUMNS: SourceColumnDef[] = [
+	{ key: 'categorie', label: 'Kategorie', sortable: true, filterType: 'select' },
+	...FMA_COLUMNS
+];
+
+const FMA_PAYMENT_COLUMNS: SourceColumnDef[] = [
+	{ key: 'categorie', label: 'Kategorie', sortable: true, filterType: 'select' },
+	...FMA_COLUMNS
 ];
 
 /** Wraps a parse function so every entity carries the variant's source ID. */
@@ -166,8 +176,8 @@ const SOURCES: Partial<Record<SourceId, SourceDefinition>> = {
 		country: 'AT',
 		accentColor: 'amber',
 		uploadFormats: ['csv'],
-		columns: FMA_COLUMNS,
-		parse: withSourceLabel('fma-credit', parseFmaEntities)
+		columns: FMA_CREDIT_COLUMNS,
+		parse: withSourceLabel('fma-credit', parseFmaCreditEntities)
 	},
 	'fma-payment': {
 		id: 'fma-payment',
@@ -175,13 +185,65 @@ const SOURCES: Partial<Record<SourceId, SourceDefinition>> = {
 		country: 'AT',
 		accentColor: 'purple',
 		uploadFormats: ['csv'],
-		columns: FMA_COLUMNS,
-		parse: withSourceLabel('fma-payment', parseFmaEntities)
+		columns: FMA_PAYMENT_COLUMNS,
+		parse: withSourceLabel('fma-payment', parseFmaPaymentEntities)
 	}
 };
 
 export function getSource(id: string): SourceDefinition | undefined {
 	return SOURCES[id as SourceId];
+}
+
+export interface DownloadLink {
+	url: string;
+	label: string;
+}
+
+/**
+ * Official page where the full register / export can be obtained.
+ * These are intentionally links, not server-side downloads: BaFin has no
+ * documented API, and the EBA CIR page does not expose the PIR-style ZIP
+ * endpoint. The user downloads/exports there and uploads the file here.
+ */
+const DOWNLOAD_LINKS: Partial<Record<SourceId, DownloadLink>> = {
+	eba: {
+		url: 'https://eba.europa.eu/risk-and-data-analysis/data/registers',
+		label: 'EBA registers'
+	},
+	'eba-credit': {
+		url: 'https://euclid.eba.europa.eu/register/cir/disclaimer',
+		label: 'CIR register'
+	},
+	'eba-payment': {
+		url: 'https://euclid.eba.europa.eu/register/pir/registerDownload',
+		label: 'Download PIR'
+	},
+	regafi: { url: 'https://www.regafi.fr/', label: 'REGAFI' },
+	'regafi-credit': { url: 'https://www.regafi.fr/', label: 'REGAFI' },
+	'regafi-payment': { url: 'https://www.regafi.fr/', label: 'REGAFI' },
+	bafin: { url: 'https://portal.mvp.bafin.de/database/InstInfo/', label: 'BaFin UDB' },
+	'bafin-credit': { url: 'https://portal.mvp.bafin.de/database/InstInfo/', label: 'BaFin UDB' },
+	'bafin-payment': { url: 'https://portal.mvp.bafin.de/database/InstInfo/', label: 'BaFin UDB' },
+	fma: { url: 'https://www.fma.gv.at/unternehmensdatenbank-suche/', label: 'FMA database' },
+	'fma-credit': {
+		url: 'https://www.fma.gv.at/unternehmensdatenbank-suche/',
+		label: 'FMA database'
+	},
+	'fma-payment': {
+		url: 'https://www.fma.gv.at/unternehmensdatenbank-suche/',
+		label: 'FMA database'
+	}
+};
+
+export function getDownloadLink(id: string): DownloadLink | undefined {
+	return DOWNLOAD_LINKS[id as SourceId];
+}
+
+/** Sources with a working server-side download connector. */
+const DOWNLOADABLE_SOURCES = new Set<SourceId>(['eba-credit', 'eba-payment', 'bafin-credit', 'bafin-payment', 'regafi']);
+
+export function canDownloadSource(id: string): boolean {
+	return DOWNLOADABLE_SOURCES.has(id as SourceId);
 }
 
 export function getColumnsForSource(id: string): SourceColumnDef[] {

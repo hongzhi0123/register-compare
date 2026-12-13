@@ -1,4 +1,4 @@
-﻿import type { NormalizedEntity, CountryRoles, ErlaubnisDetail } from '$lib/types';
+import type { NormalizedEntity, CountryRoles, ErlaubnisDetail } from '$lib/types';
 import { parseCsv } from './csv-parser';
 import { extractRoleFromErlaubnis } from './bafin-role-map';
 import type { ParseInput } from './types';
@@ -10,10 +10,26 @@ interface ErlaubnisEntry {
 	endReason: string | null;
 }
 
+/**
+ * The BaFin export occasionally contains an unmatched quote (for example in a
+ * street such as `"c/o Regus Tower ...`). In line-oriented mode this would make
+ * the CSV parser consume the rest of the line as one quoted field. Remove the
+ * unmatched opening quote so the row keeps its column structure.
+ */
+function repairUnbalancedQuotes(text: string): string {
+	return text
+		.split(/\r?\n/)
+		.map((line) => {
+			const quoteCount = (line.match(/"/g) ?? []).length;
+			return quoteCount % 2 === 1 ? line.replace('"', '') : line;
+		})
+		.join('\n');
+}
+
 export async function parseBafinEntities(input: ParseInput): Promise<NormalizedEntity[]> {
 	if (!input.text) throw new Error('BaFin parser requires CSV text');
 
-	const rawRows = parseCsv(input.text, ';');
+	const rawRows = parseCsv(repairUnbalancedQuotes(input.text), ';');
 	if (rawRows.length === 0) return [];
 
 	// Group continuation rows: rows with empty NAME belong to the previous company
